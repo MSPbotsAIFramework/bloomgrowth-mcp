@@ -204,6 +204,11 @@ class BloomGrowthClient:
                     raise BloomGrowthError(resp.status_code, f"Bloom Growth answered {method} {path} with a redirect.", "unknown")
                 if resp.status_code != 204 and not resp.content.strip():
                     raise BloomGrowthError(resp.status_code, f"Bloom Growth answered {method} {path} with an empty response.", "unknown")
+                try:
+                    if resp.content.strip():
+                        resp.json()
+                except ValueError:
+                    raise BloomGrowthError(resp.status_code, f"Bloom Growth answered {method} {path} with something that is not JSON.", "unknown")
             return self._parse_body(resp)
 
         # Unreachable in practice (loop always returns or raises above), but

@@ -64,3 +64,15 @@ async def test_plain_get_retries_5xx_and_sends_spec_header(calls):
     assert len(calls) == 2
     assert calls[-1].headers["X-Test"] == "1" and calls[-1].headers["Authorization"] == "Bearer k"
     assert str(calls[-1].url) == "https://app.bloomgrowth.com/api/v1/users/mine"
+
+
+@pytest.mark.asyncio
+async def test_write_with_non_json_200_is_unknown_and_read_is_unchanged(monkeypatch):
+    html = lambda request: httpx.Response(200, text="<html>login</html>", headers={"content-type": "text/html"})
+    monkeypatch.setattr(api_client, "_http_client", httpx.AsyncClient(transport=httpx.MockTransport(html)))
+    with pytest.raises(BloomGrowthError) as e:
+        await _client().request("POST", "/api/v1/users/mine", json_body={"a": 1})
+    assert e.value.outcome == "unknown" and e.value.retryable is False
+    assert '"retryable": false' in e.value.to_envelope().replace('":false', '": false')
+    assert "Check the record" in e.value.to_envelope()
+    assert await _client().request("GET", "/api/v1/users/mine") == {"raw_response": "<html>login</html>"}
