@@ -57,6 +57,32 @@ class BloomGrowthError(Exception):
         return error_envelope(code, self.message, retryable)
 
 
+class SpecClient:
+    """Adapter the spec-generated tools (tools/generated.py) call: ``request(method, path, params=, json_body=, headers=)``.
+
+    Spec paths (``/api/v1/...``) are relative to the base the BloomGrowthClient holds. Writes
+    (any non-GET, and GET-typed state changes flagged ``side_effect``) retry only on 429.
+    """
+
+    def __init__(self, client: "BloomGrowthClient"):
+        self._client = client
+
+    async def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict | None = None,
+        json_body: Any = None,
+        headers: dict[str, str] | None = None,
+        side_effect: bool = False,
+    ) -> Any:
+        return await self._client._request(
+            method, path, params=params, json_body=json_body,
+            extra_headers=headers, only_429=(method != "GET" or side_effect),
+        )
+
+
 class BloomGrowthClient:
     """Async httpx client wrapping the Bloom Growth REST API (v1).
 
@@ -101,11 +127,22 @@ class BloomGrowthClient:
         return await self._request("DELETE", path, params=params)
 
     async def _request(
-        self, method: str, path: str, params: dict | None = None, json_body: Any = None
+        self,
+        method: str,
+        path: str,
+        params: dict | None = None,
+        json_body: Any = None,
+        *,
+        extra_headers: dict[str, str] | None = None,
+        only_429: bool = False,
     ) -> Any:
         client = _get_http_client()
         url = f"{self._base_url}{path}"
         headers = self._headers()
+        for k, v in (extra_headers or {}).items():  # spec-declared headers only; never auth/content headers
+            if k.lower() not in ("authorization", "accept", "content-type", "content-length", "host"):
+                headers[k] = v
+        retryable = {429} if only_429 else _RETRYABLE_STATUS  # state-changing calls retry only the refused-before-processing 429
         params = self._clean_params(params)
 
         last_exc: Exception | None = None
@@ -116,12 +153,12 @@ class BloomGrowthClient:
                 )
             except httpx.RequestError as e:
                 last_exc = e
-                if attempt < _MAX_RETRIES:
+                if attempt < _MAX_RETRIES and not only_429:
                     await asyncio.sleep(min(2**attempt, _MAX_BACKOFF_SECONDS))
                     continue
                 raise BloomGrowthError(0, f"{e or type(e).__name__} (url={url})") from e
 
-            if resp.status_code in _RETRYABLE_STATUS and attempt < _MAX_RETRIES:
+            if resp.status_code in retryable and attempt < _MAX_RETRIES:
                 delay = self._retry_delay(resp, attempt)
                 await asyncio.sleep(delay)
                 continue
