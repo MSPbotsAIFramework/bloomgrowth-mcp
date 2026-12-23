@@ -2243,3 +2243,91 @@ OPS = [{'name': 'bloomgrowth_get_api_v1_headline_notes_headline_id',
               'desc': "The user's id in the organization, the same id v1 takes."}],
   'body': None,
   'oid': ''}]
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Curation (hand-written; re-apply after regenerating the table above).
+# Plain reads are the only class that is served. Reads that return a link to a notes pad, people records
+# or other free-form content are restricted_read (kept, never registered). DELETE operations stay
+# high_risk; everything that changes data takes no confirm parameter.
+# ---------------------------------------------------------------------------------------------------------
+import re as _re
+
+UNTESTED = True  # no live Bloom Growth account has called any of these yet
+
+# Keys never returned, at any depth. Matched against the key folded to snake_case (camelCase, hyphen, dot and
+# space forms alike). Cost centres and currency or tax rates stay.
+DROP_PATTERN = (
+    r"cost(?!_?cent(er|re))|price|pricing|margin|revenue|budget"
+    r"|(hourly|bill|billing|labor|labour|unit|contract|pay|sell|cost)_?rates?(_|$)|^rates?$"
+    r"|custom_?(field|attribute|propert)"
+    r"|(^|_)(url|uri)(_|$)|url$|uri$|(^|_)links?(_|$)|external_?link|href|published_id|report_access"
+    r"|request_body|automation_params|uri_params|(^|_)(command|script|trace|logs?)(_|$)|connection_string"
+    r"|token|secret|passw|api_?key|private_?key"
+    r"|email|phone|mobile|user_?name|(^|_)login|(^|_)notes?(_|$)"
+)
+_DROP = _re.compile(DROP_PATTERN, _re.IGNORECASE)
+
+# Reads returning a link to a notes pad: restricted.
+_RESTRICT_PATH = _re.compile(r"/notes/")
+# Reads whose answer is a list without upstream paging: limit/offset are applied here.
+_LISTS = frozenset("""
+/api/v1/headline/users/{USER_ID} /api/v1/headline/users/mine /api/v1/issues/users/mine /api/v1/issues/users/{USER_ID}
+/api/v1/L10/{MEETING_ID}/rocks /api/v1/L10/list /api/v1/L10/{USER_ID}/list /api/v1/l10/{MEETING_ID}/issues
+/api/v1/l10/{MEETING_ID}/todos /api/v1/l10/{MEETING_ID}/headlines /api/v1/l10/{MEETING_ID}/measurables
+/api/v1/process/list /api/v1/process/folder/list /api/v1/process/{PROCESS_ID}/steps
+/api/v1/process/execution/{STARTED_PROCESS_ID}/steps /api/v1/rocks/user/mine /api/v1/archivedrocks/user/mine
+/api/v1/rocks/{ROCK_ID}/milestones /api/v1/rocks/user/{USER_ID} /api/v1/archivedrocks/user/{USER_ID}
+/api/v1/todo/users/mine /api/v1/todo/user/{USER_ID} /api/v2/measurables/{measurableId}/scores
+""".split())
+
+_ID_WORDS = {"HEADLINE": "headline", "ISSUE": "issue", "MEETING": "weekly meeting", "USER": "user", "ROCK": "goal (rock)",
+             "MILESTONE": "milestone", "PROCESS": "process", "STARTED_PROCESS": "started process", "MEASURABLE": "measurable",
+             "SCORE": "score", "SEAT": "seat", "ROLE": "role", "TEAM": "team", "TODO": "to-do", "STEP": "process step",
+             "QUARTERLY_CONVERSATION": "quarterly conversation", "WEEK": "week"}
+_FLAGS = {
+    "include_origin": "Also return where each record originated (adds the origin data the API provides).",
+    "include_archive": "Include archived goals.",
+    "include_resolved": "Include resolved issues.",
+    "include_closed": "Include closed to-dos.",
+    "folder_id": "Only processes in this folder ID.",
+    "show_controls": "Show the editing controls in the notes pad.",
+    "read_only": "Open the notes pad read-only.",
+    "status": "Completion state to set.",
+    "term": "Name to search for.",
+    "name": "Name of the role.",
+    "user_id": "ID of the user.",
+}
+
+
+def _id_desc(p):
+    key = _re.sub(r"_?ID$", "", p["wire"], flags=_re.I).upper()
+    key = _re.sub(r"(?<=[a-z])(?=[A-Z])", "_", _re.sub(r"Id$", "", p["wire"])).upper() if p["wire"].endswith("Id") else key
+    word = _ID_WORDS.get(key)
+    return f"ID of the {word}." if word else ""
+
+
+def _curate() -> None:
+    for op in OPS:
+        op["summary"] = _re.sub(r"\s*<br\s*/?>\s*", " ", op["summary"] or "").strip()
+        if op["cls"] == "read" and _RESTRICT_PATH.search(op["path"]):
+            op["cls"] = "restricted_read"
+        for p in op["params"]:
+            if not p["desc"]:
+                p["desc"] = _FLAGS.get(p["py"]) or (_id_desc(p) if p["loc"] == "path" or p["py"].endswith("_id") else "")
+        if op["cls"] == "read":
+            op["params"] = [p for p in op["params"] if not _DROP.search(p["wire"])]
+            if op["path"] in _LISTS and not any(p["py"] == "limit" for p in op["params"]):
+                op["params"] += [
+                    {"py": "limit", "wire": "limit", "loc": "query", "req": False, "type": "integer", "item": None, "enum": None,
+                     "csv": False, "local": True, "desc": "Rows to return, at most 50 (default 50). Applied after the fetch."},
+                    {"py": "offset", "wire": "offset", "loc": "query", "req": False, "type": "integer", "item": None, "enum": None,
+                     "csv": False, "local": True, "desc": "Rows to skip before the first returned row (default 0)."},
+                ]
+        elif op["method"] == "DELETE":
+            op["summary"] = op["summary"].rstrip(".") + ". Deletes or removes data; Bloom Growth documents no undo, so treat it as permanent."
+        elif op["cls"] in ("write", "high_risk"):
+            op["summary"] = op["summary"].rstrip(".") + ". Changes data in Bloom Growth."
+
+
+_curate()

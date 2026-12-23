@@ -42,10 +42,11 @@ async def test_write_not_retried_on_500(calls):
 
 
 @pytest.mark.asyncio
-async def test_write_retried_on_429(calls):
+async def test_write_429_is_sent_once_and_marked_not_executed(calls):
     calls.plan["statuses"] = [429, 200]
-    assert await _client().request("POST", "/api/v1/users/mine", json_body={"a": 1}) == {"ok": True}
-    assert len(calls) == 2
+    with pytest.raises(BloomGrowthError) as e:
+        await _client().request("POST", "/api/v1/users/mine", json_body={"a": 1})
+    assert len(calls) == 1 and e.value.refused is True
 
 
 @pytest.mark.asyncio
