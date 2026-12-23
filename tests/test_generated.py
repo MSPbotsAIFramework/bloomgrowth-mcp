@@ -95,7 +95,7 @@ def _no_sleep(monkeypatch):
 FACTORY = (lambda: SpecClient(BloomGrowthClient('t', 'https://app.bloomgrowth.com')))
 EXTRA = []  # auth/token calls a vendor client makes before each request
 EXPECT = (lambda p: p)
-BY = {o["name"]: o for o in OPS}
+BY = {o["name"]: o for o in OPS if o["name"] not in G.NEVER_SERVED}  # NEVER_SERVED tools are not registered
 
 
 def _val(p):
@@ -245,9 +245,9 @@ async def test_error_envelope(name):
         changes = op["cls"] in ("write", "high_risk")
         assert data["error"]["retryable"] is (status == 429 or (status == 500 and not changes))
         if changes and status == 429:
-            assert "Not executed" in data["error"]["message"]
+            assert "Not carried out" in data["error"]["message"]
         if changes and status == 500:
-            assert "may have been made" in data["error"]["message"]
+            assert "may already have been carried out" in data["error"]["message"]
 
 
 @pytest.mark.asyncio
@@ -261,7 +261,7 @@ async def test_network_error_returns_envelope(monkeypatch, exc_cls):
 
     monkeypatch.setattr(httpx.AsyncClient, "send", boom)
     seen = set()
-    for op in OPS:
+    for op in BY.values():
         write = op["cls"] in ("write", "high_risk")
         if write in seen or (write is False and op["method"] != "GET" and not False):
             continue
@@ -276,8 +276,9 @@ async def test_network_error_returns_envelope(monkeypatch, exc_cls):
 async def test_registry_complete_and_unique():
     app = _app()
     names = await _names(app)
-    assert len(OPS) == len(BY)
-    assert set(BY) <= set(names)
+    assert len(OPS) == len(BY) + len(G.NEVER_SERVED)
+    assert set(BY) == set(names)
+    assert not G.NEVER_SERVED & set(names)
 
 
 def test_slim_caps():
@@ -291,7 +292,7 @@ def test_slim_caps():
 
 @pytest.mark.asyncio
 async def test_path_param_injection_rejected():
-    cand = [(o, p) for o in OPS if o["cls"] == "read" for p in o["params"]
+    cand = [(o, p) for o in BY.values() if o["cls"] == "read" for p in o["params"]
             if p["loc"] == "path" and p["type"] == "string" and not p.get("enum")]
     if not cand:
         pytest.skip("no string path parameters")

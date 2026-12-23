@@ -76,6 +76,9 @@ class BloomGrowthError(Exception):
         return error_envelope(code, self.message, retryable)
 
 
+TOKEN_PATH = "/token"  # issues a token for the posted credentials; repeating it changes nothing
+
+
 class SpecClient:
     """Adapter the spec-generated tools (tools/generated.py) call: ``request(method, path, params=, json_body=, headers=)``.
 
@@ -96,10 +99,11 @@ class SpecClient:
         json_body: Any = None,
         headers: dict[str, str] | None = None,
         side_effect: bool = False,
+        form_body: dict | None = None,
     ) -> Any:
         return await self._client._request(
-            method, path, params=params, json_body=json_body,
-            extra_headers=headers, write=(method != "GET" or side_effect),
+            method, path, params=params, json_body=json_body, form_body=form_body,
+            extra_headers=headers, write=(method != "GET" or side_effect) and path != TOKEN_PATH,
         )
 
 
@@ -153,6 +157,7 @@ class BloomGrowthClient:
         params: dict | None = None,
         json_body: Any = None,
         *,
+        form_body: dict | None = None,
         extra_headers: dict[str, str] | None = None,
         only_429: bool = False,
         write: bool = False,
@@ -160,6 +165,9 @@ class BloomGrowthClient:
         client = _get_http_client()
         url = f"{self._base_url}{path}"
         headers = self._headers()
+        if form_body is not None:  # token exchange: the caller's credentials are in the body, no bearer header
+            headers.pop("Authorization", None)
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
         for k, v in (extra_headers or {}).items():  # spec-declared headers only; never auth/content headers
             if k.lower() not in ("authorization", "accept", "content-type", "content-length", "host"):
                 headers[k] = v
@@ -169,9 +177,10 @@ class BloomGrowthClient:
         last_exc: Exception | None = None
         for attempt in range(_MAX_RETRIES + 1):
             try:
-                kw = {"follow_redirects": False} if write else {}
+                kw = {"follow_redirects": False} if write or form_body is not None else {}
                 resp = await client.request(
-                    method, url, headers=headers, params=params, json=json_body, **kw
+                    method, url, headers=headers, params=params,
+                    **({"data": form_body} if form_body is not None else {"json": json_body}), **kw
                 )
             except httpx.RequestError as e:
                 last_exc = e
@@ -188,6 +197,8 @@ class BloomGrowthClient:
                 continue
 
             self._raise_for_status(resp, write)
+            if form_body is not None and 300 <= resp.status_code < 400:
+                raise BloomGrowthError(resp.status_code, f"Bloom Growth answered {method} {path} with a redirect; the credentials were not forwarded.")
             if write:  # a redirect or an empty 200/201 leaves the result unclear
                 if 300 <= resp.status_code < 400:
                     raise BloomGrowthError(resp.status_code, f"Bloom Growth answered {method} {path} with a redirect.", "unknown")
@@ -223,7 +234,7 @@ class BloomGrowthClient:
             try:
                 detail = resp.json()
                 if isinstance(detail, dict):
-                    msg = detail.get("message") or detail.get("error") or str(detail)
+                    msg = detail.get("message") or detail.get("error_description") or detail.get("error") or str(detail)
                 else:
                     msg = str(detail)
             except ValueError:

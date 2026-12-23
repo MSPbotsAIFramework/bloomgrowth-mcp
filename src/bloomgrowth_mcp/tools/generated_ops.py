@@ -1215,7 +1215,7 @@ OPS = [{'name': 'bloomgrowth_get_api_v1_headline_notes_headline_id',
   'method': 'GET',
   'path': '/api/v1/rocks/notes/{ROCK_ID}',
   'cls': 'read',
-  'summary': 'Get a URL with the Notes Pad for an specific rock',
+  'summary': 'Get a URL with the Notes Pad for a specific rock',
   'params': [{'py': 'rock_id',
               'wire': 'ROCK_ID',
               'loc': 'path',
@@ -2242,18 +2242,38 @@ OPS = [{'name': 'bloomgrowth_get_api_v1_headline_notes_headline_id',
               'csv': False,
               'desc': "The user's id in the organization, the same id v1 takes."}],
   'body': None,
+  'oid': ''},
+ {'name': 'bloomgrowth_post_token',
+  'method': 'POST',
+  'path': '/token',
+  'cls': 'write',
+  'summary': 'Exchange a Bloom Growth email and password for an access token',
+  'params': [],
+  'body': {'kind': 'form', 'req': True, 'desc': 'Form fields grant_type=password, userName, password', 'ct': 'application/x-www-form-urlencoded'},
   'oid': ''}]
 
 
 # ---------------------------------------------------------------------------------------------------------
 # Curation (hand-written; re-apply after regenerating the table above).
-# Plain reads are the only class that is served. Reads that return a link to a notes pad, people records
-# or other free-form content are restricted_read (kept, never registered). DELETE operations stay
-# high_risk; everything that changes data takes no confirm parameter.
+# All four classes are served, each tool behind the explicit-grant header. Reads that return people records
+# or other free-form content are restricted_read. DELETE operations stay high_risk. Nothing that changes
+# data takes a confirm parameter.
 # ---------------------------------------------------------------------------------------------------------
 import re as _re
 
 UNTESTED = True  # no live Bloom Growth account has called any of these yet
+
+# Nothing is withheld from registration.
+NEVER_SERVED = frozenset()
+
+# These answer with an access token or a link that opens a record, in plain text: only they return it, unfiltered.
+SECRET_OUT = frozenset((
+    "bloomgrowth_post_token",
+    "bloomgrowth_get_api_v1_headline_notes_headline_id",
+    "bloomgrowth_get_api_v1_issues_notes_issue_id",
+    "bloomgrowth_get_api_v1_rocks_notes_rock_id",
+    "bloomgrowth_get_api_v1_todo_notes_todo_id",
+))
 
 # Keys never returned, at any depth. Matched against the key folded to snake_case (camelCase, hyphen, dot and
 # space forms alike). Cost centres and currency or tax rates stay.
@@ -2268,8 +2288,9 @@ DROP_PATTERN = (
 )
 _DROP = _re.compile(DROP_PATTERN, _re.IGNORECASE)
 
-# Reads returning a link to a notes pad: restricted.
-_RESTRICT_PATH = _re.compile(r"/notes/")
+# Cut answers say how to read on with these parameters (applied here, after the fetch).
+PAGING_PARAMS = (("limit", "offset"),)
+
 # Reads whose answer is a list without upstream paging: limit/offset are applied here.
 _LISTS = frozenset("""
 /api/v1/headline/users/{USER_ID} /api/v1/headline/users/mine /api/v1/issues/users/mine /api/v1/issues/users/{USER_ID}
@@ -2279,6 +2300,12 @@ _LISTS = frozenset("""
 /api/v1/process/execution/{STARTED_PROCESS_ID}/steps /api/v1/rocks/user/mine /api/v1/archivedrocks/user/mine
 /api/v1/rocks/{ROCK_ID}/milestones /api/v1/rocks/user/{USER_ID} /api/v1/archivedrocks/user/{USER_ID}
 /api/v1/todo/users/mine /api/v1/todo/user/{USER_ID} /api/v2/measurables/{measurableId}/scores
+/api/v1/L10/{MEETING_ID}/attendees /api/v1/l10/{MEETING_ID}/users/{USER_ID}/issues /api/v1/l10/{MEETING_ID}/users/{USER_ID}/todos
+/api/v1/l10/{MEETING_ID}/users/{USER_ID}/headlines /api/v1/l10/{MEETING_ID}/users/{USER_ID}/rocks
+/api/v1/l10/{MEETING_ID}/users/{USER_ID}/measurables /api/v1/quarterlyconversations /api/v1/search/all /api/v1/search/user
+/api/v1/seats/{SEAT_ID}/users /api/v1/seats/user/{USER_ID} /api/v1/seats/user/mine /api/v1/seats/{SEAT_ID}/roles
+/api/v1/teams/{TEAM_ID}/members /api/v1/users/{userId}/directreports /api/v1/users/minedirectreports
+/api/v1/users/mineviewable /api/v1/users/{userId}/seats
 """.split())
 
 _ID_WORDS = {"HEADLINE": "headline", "ISSUE": "issue", "MEETING": "weekly meeting", "USER": "user", "ROCK": "goal (rock)",
@@ -2294,10 +2321,119 @@ _FLAGS = {
     "show_controls": "Show the editing controls in the notes pad.",
     "read_only": "Open the notes pad read-only.",
     "status": "Completion state to set.",
-    "term": "Name to search for.",
+    "term": "Name to search for (not an email address or phone number).",
     "name": "Name of the role.",
     "user_id": "ID of the user.",
 }
+
+_PAGE_PARAMS = [
+    {"py": "limit", "wire": "limit", "loc": "query", "req": False, "type": "integer", "item": None, "enum": None,
+     "csv": False, "local": True, "desc": "Rows to return, at most 50 (default 50). Applied after the fetch."},
+    {"py": "offset", "wire": "offset", "loc": "query", "req": False, "type": "integer", "item": None, "enum": None,
+     "csv": False, "local": True, "desc": "Rows to skip before the first returned row (default 0)."},
+]
+
+_NO_UNDO = "no restore operation exists in the API, so treat it as permanent"
+# What each change does and whether it can be undone (key: tool name without the "bloomgrowth_" prefix).
+_EFFECT_TEXT = {
+    "put_api_v1_headline_headline_id": "Renames the headline (title replaced); the old title is not kept. Reversible by setting the title again.",
+    "delete_api_v1_headline_headline_id": f"Deletes the headline; {_NO_UNDO}.",
+    "post_api_v1_issues_create": "Creates a new issue in a weekly meeting (adds a record). Not undoable through this API.",
+    "post_api_v1_issues_issue_id_movetovto": "Moves the issue to the vision/traction organizer. Reversible with the move-from-VTO tool.",
+    "post_api_v1_issues_issue_id_movefromvto": "Moves the issue out of the vision/traction organizer. Reversible with the move-to-VTO tool.",
+    "post_api_v1_issues_issue_id_movetomeeting_meeting_id": "Moves the issue to another weekly meeting. Reversible by moving it back.",
+    "post_api_v1_issues_issue_id_complete": "Sets the issue's completed state as sent in the body. Reversible by sending the opposite value.",
+    "put_api_v1_issues_issue_id": "Changes the issue's title, owner or compartment (fields sent are replaced). Reversible only by sending the old values.",
+    "post_api_v1_l10_create": "Creates a new weekly meeting, optionally adding the caller. Not undoable except by deleting the meeting.",
+    "put_api_v1_l10_meeting_id": "Renames the weekly meeting. Reversible by setting the title again.",
+    "delete_api_v1_l10_meeting_id": f"Deletes the weekly meeting; {_NO_UNDO}.",
+    "post_api_v1_l10_meeting_id_measurables_measurable_id": "Adds an existing measurable to the meeting's scorecard. Reversible with the remove-measurable tool.",
+    "delete_api_v1_l10_meeting_id_measurables_mea_b8d24f": "Removes the measurable from the meeting's scorecard; the measurable itself stays. It can be added again.",
+    "post_api_v1_l10_meeting_id_rocks_rock_id": "Adds an existing goal to the meeting. Reversible with the remove-goal tool.",
+    "delete_api_v1_l10_meeting_id_rocks_rock_id": "Removes the goal from the meeting; the goal itself stays. Can be added again.",
+    "post_api_v1_l10_meeting_id_rocks_rock_id_bus_6ea5db": "Adds the goal to the business plan. Reversible with the matching remove tool.",
+    "delete_api_v1_l10_meeting_id_rocks_rock_id_b_551017": "Removes the goal from the business plan; the goal itself stays. Can be added again.",
+    "post_api_v1_l10_meeting_id_todos": "Creates a new to-do in the meeting (adds a record, may notify the assignee). Not undoable through this API.",
+    "post_api_v1_l10_meeting_id_issues": "Creates a new issue in the meeting (adds a record). Not undoable through this API except by removing it from the meeting.",
+    "delete_api_v1_l10_meeting_id_issues_issue_id": "Removes the issue from the meeting; the API does not say whether the issue record survives, so treat it as permanent.",
+    "post_api_v1_l10_meeting_id_headlines": "Creates a new headline in the meeting (adds a record). Not undoable except by deleting it.",
+    "post_api_v1_l10_meeting_id_rocks": "Creates a new goal and puts it in the meeting (adds a record). Not undoable except by deleting it.",
+    "delete_api_v1_l10_meeting_id_headlines_headline_id": "Removes the headline from the meeting; the API does not say whether the headline survives, so treat it as permanent.",
+    "post_api_v1_l10_meeting_id_attendees_user_id": "Adds a user to the meeting's attendees (may notify the user). The API has no remove-attendee operation.",
+    "create_measurable_full": "Creates a measurable (adds a KPI record). Not undoable through this API.",
+    "set_measurable_week_value_full": "Sets the score for one week, creating it if missing; a null value deletes the score. Reversible by setting the old value again.",
+    "update_measurable_full": "Changes the measurable's name, target, direction or unit (fields sent are replaced). Reversible only by sending the old values.",
+    "put_api_v1_milestones_milestone_id": "Changes the milestone's title, due date or status (fields sent are replaced). Reversible only by sending the old values.",
+    "delete_api_v1_milestones_milestone_id": f"Deletes the milestone; {_NO_UNDO}.",
+    "post_api_v1_process_process_id_execute": "Starts a new run of the process (creates a started process with its steps, may notify assignees). Not undoable through this API.",
+    "post_api_v1_process_steps_step_id": "Sets the completion of a process step. Reversible by sending the old value.",
+    "post_api_v1_rocks_rock_id_milestones": "Adds a milestone to the goal (adds a record). Not undoable except by deleting it.",
+    "post_api_v1_rocks_create": "Creates a new goal (adds a record). Not undoable except by deleting it.",
+    "put_api_v1_rocks_rock_id": "Changes the goal's title, owner or completion (fields sent are replaced). Reversible only by sending the old values.",
+    "delete_api_v1_rocks_rock_id": f"Deletes the goal; {_NO_UNDO}. Archiving (archive tool) is the recoverable alternative.",
+    "put_api_v1_rocks_rock_id_restore": "Restores an archived goal. Reversible with the archive tool.",
+    "put_api_v1_rocks_rock_id_archive": "Archives the goal (hides it from active lists). Reversible with the restore tool.",
+    "put_api_v1_role_role_id": "Changes the role's title (replaced). Reversible by setting the old title.",
+    "delete_api_v1_role_role_id": "Removes the role from its seat. Recoverable with the role restore tool.",
+    "patch_api_v1_role_role_id_restore": "Puts a removed role back on its position. Reversible by deleting the role again.",
+    "put_api_v1_scores_score_id": "Changes the value of an existing score; a null value deletes the score. Reversible by setting the old value.",
+    "post_api_v1_seats_seat_id_directreport_user_id": "Adds a user as a direct report below the seat (changes the organization chart). Reversible by removing the user from the seat.",
+    "delete_api_v1_seats_seat_id": f"Deletes the seat from the organization chart; {_NO_UNDO}.",
+    "put_api_v1_seats_seat_id_position": "Sets the seat's position title (replaced). Reversible by setting the old title.",
+    "delete_api_v1_seats_seat_id_position": "Removes the seat's position; it can be set again, but the old title is not kept.",
+    "post_api_v1_seats_seat_id_user_user_id": "Puts a user in the seat (replaces the current holder). Reversible by setting the old user.",
+    "delete_api_v1_seats_seat_id_user": "Removes the user from the seat; it can be filled again, but the previous holder is not kept.",
+    "put_api_v1_seats_seat_id_role": "Creates a role from the seat (adds a record). Reversible with the role delete tool.",
+    "post_api_v1_teams_create": "Creates a new team (adds a record). The API has no team delete operation.",
+    "put_api_v1_teams_team_id": "Renames the team (replaced). Reversible by setting the old title.",
+    "post_api_v1_teams_team_id_member_user_id": "Adds a user to the team. Reversible with the remove-member tool.",
+    "delete_api_v1_teams_team_id_member_user_id": "Removes the user from the team; can be added again.",
+    "post_api_v1_todo_create": "Creates a personal to-do (adds a record). Not undoable through this API.",
+    "put_api_v1_todo_todo_id": "Changes the to-do's title or due date (fields sent are replaced). Reversible only by sending the old values.",
+    "post_api_v1_todo_todo_id_complete": "Sets the to-do's completion. Reversible by sending the opposite value.",
+    "v2_put_api_v2_scores_score_id": "Sets a score's value; a null value clears it. Reversible by setting the old value.",
+    }
+def _tool(k: str) -> str:
+    return ("bloomgrowthv2_" + k[3:]) if k.startswith("v2_") else "bloomgrowth_" + k
+
+
+# Calls that add a record or link: not a PUT-style overwrite, and repeating them is not safe.
+_OVERWRITING_POSTS = frozenset(_tool(k) for k in ("post_api_v1_issues_issue_id_complete", "post_api_v1_todo_todo_id_complete",
+                                                  "post_api_v1_process_steps_step_id", "post_api_v1_seats_seat_id_user_user_id"))
+ADDITIVE = frozenset(_tool(k) for k in _EFFECT_TEXT if (k.startswith("post_") or k == "put_api_v1_seats_seat_id_role")) - _OVERWRITING_POSTS
+OVERWRITES = _OVERWRITING_POSTS  # set a value or replace the holder: destructive in the annotation sense
+NOT_IDEMPOTENT = ADDITIVE | OVERWRITES
+EMPTY_WRITE_UNKNOWN = False  # the client treats an empty 200/201 as unknown itself; a real 204 is a success
+
+# Reads returning a link to a notes pad.
+_RESTRICT_PATH = _re.compile(r"/notes/")
+
+
+_READ_TEXT = (
+    ("/search/", "Returns people and records matching the name; contact details (email, phone) are withheld."),
+    ("/quarterlyconversations", "Returns quarterly conversation (performance review) records: who talked with whom and the answers given."),
+    ("/attendees", "Returns the meeting's attendees (names and ids; contact details withheld)."),
+    ("/l10/", "Returns one user's work items in the meeting, which may include private to-do and issue text (contact details withheld)."),
+    ("/scorecard", "Returns the user's KPIs and scores, which are personal performance data."),
+    ("/seats", "Returns org-chart data: seats, positions, roles and the people holding them (contact details withheld)."),
+    ("/role/", "Returns a role of an org-chart seat."),
+    ("/teams/", "Returns the team's members (names and ids; contact details withheld)."),
+    ("/users", "Returns user profiles and reporting lines (names, titles; email, phone and links withheld)."),
+)
+
+
+def _read_effects() -> dict:
+    out = {}
+    for op in OPS:
+        if op["name"] in SECRET_OUT:
+            out[op["name"]] = ("Sensitive content: the answer is a credential (an access token or an access link) and is returned "
+                               "unfiltered; keep it out of logs and chat.")
+        elif op["cls"] == "restricted_read":
+            for key, text in _READ_TEXT:
+                if key in op["path"].lower():
+                    out[op["name"]] = "Sensitive content: " + text
+                    break
+    return out
 
 
 def _id_desc(p):
@@ -2310,24 +2446,24 @@ def _id_desc(p):
 def _curate() -> None:
     for op in OPS:
         op["summary"] = _re.sub(r"\s*<br\s*/?>\s*", " ", op["summary"] or "").strip()
-        if op["cls"] == "read" and _RESTRICT_PATH.search(op["path"]):
-            op["cls"] = "restricted_read"
         for p in op["params"]:
             if not p["desc"]:
                 p["desc"] = _FLAGS.get(p["py"]) or (_id_desc(p) if p["loc"] == "path" or p["py"].endswith("_id") else "")
-        if op["cls"] == "read":
+        if op["cls"] == "read" and _RESTRICT_PATH.search(op["path"]):
+            op["cls"] = "restricted_read"
+        if op["name"] in SECRET_OUT:
+            if op["name"] == "bloomgrowth_post_token":
+                op["cls"] = "restricted_read"
+                op["summary"] = ("Returns a secret in plain text: a Bloom Growth access token. Exchanges the given email and password "
+                                 "for a token; nothing stored is changed.")
+            else:
+                op["summary"] = ("Returns a secret in plain text: a link that opens the notes pad and grants access to it. "
+                                 + op["summary"].replace("Get a URL with the Notes Pad", "Gets the link to the notes pad") + ".")
+        if op["cls"] in ("read", "restricted_read"):
             op["params"] = [p for p in op["params"] if not _DROP.search(p["wire"])]
             if op["path"] in _LISTS and not any(p["py"] == "limit" for p in op["params"]):
-                op["params"] += [
-                    {"py": "limit", "wire": "limit", "loc": "query", "req": False, "type": "integer", "item": None, "enum": None,
-                     "csv": False, "local": True, "desc": "Rows to return, at most 50 (default 50). Applied after the fetch."},
-                    {"py": "offset", "wire": "offset", "loc": "query", "req": False, "type": "integer", "item": None, "enum": None,
-                     "csv": False, "local": True, "desc": "Rows to skip before the first returned row (default 0)."},
-                ]
-        elif op["method"] == "DELETE":
-            op["summary"] = op["summary"].rstrip(".") + ". Deletes or removes data; Bloom Growth documents no undo, so treat it as permanent."
-        elif op["cls"] in ("write", "high_risk"):
-            op["summary"] = op["summary"].rstrip(".") + ". Changes data in Bloom Growth."
+                op["params"] += [dict(p) for p in _PAGE_PARAMS]
 
 
+EFFECTS = {**_read_effects(), **{_tool(k): v for k, v in _EFFECT_TEXT.items()}}
 _curate()

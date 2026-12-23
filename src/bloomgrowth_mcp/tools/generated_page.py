@@ -1,6 +1,7 @@
 """Rules for the generated read tools: lists are cut here to `limit` rows (at most 50) with `offset`, a cut answer
 says how to read on, and bad paging values are refused before anything is sent."""
 import json
+import re
 from typing import Any
 
 from .generated import error_envelope, render
@@ -8,7 +9,13 @@ from .generated import error_envelope, render
 MAX_LIMIT = 50
 
 
+_EMAIL_OR_PHONE = re.compile(r"@|(\d[\s().-]*){6,}")
+
+
 async def guard(op, kw, client):
+    term = kw.get("term")  # a name search must not be a way to find out whom an email address or phone number belongs to
+    if isinstance(term, str) and _EMAIL_OR_PHONE.search(term):
+        return error_envelope("invalid_argument", "term must be a name; searching by email address or phone number is not supported.")
     limit, offset = kw.get("limit"), kw.get("offset")
     for name, v, low in (("limit", limit, 1), ("offset", offset, 0)):
         if v is not None and (isinstance(v, bool) or not isinstance(v, int) or v < low):
